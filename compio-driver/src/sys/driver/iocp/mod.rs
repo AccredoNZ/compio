@@ -42,6 +42,10 @@ pub(crate) struct Driver {
     /// The operations the I/O manager is currently executing.
     in_flight: HashSet<*mut Overlapped>,
     drop_timeout: Duration,
+    #[cfg(not(feature = "iocp-global"))]
+    nonblocking_batch_limit: Option<std::num::NonZero<u32>>,
+    #[cfg(not(feature = "iocp-global"))]
+    blocking_batch_limit: Option<std::num::NonZero<u32>>,
     pool: AsyncifyPool,
     completed_tx: Sender<Entry>,
     completed_rx: Receiver<Entry>,
@@ -65,6 +69,10 @@ impl Driver {
             waits: HashMap::default(),
             in_flight: HashSet::default(),
             drop_timeout: builder.drop_timeout,
+            #[cfg(not(feature = "iocp-global"))]
+            nonblocking_batch_limit: builder.iocp_nonblocking_batch_limit,
+            #[cfg(not(feature = "iocp-global"))]
+            blocking_batch_limit: builder.iocp_blocking_batch_limit,
             pool: builder.create_or_get_thread_pool(),
             _local_marker: PhantomData,
         })
@@ -218,7 +226,18 @@ impl Driver {
         } else {
             timeout
         };
-        let result = self.notify.port.poll(timeout).map(|entries| {
+        #[cfg(not(feature = "iocp-global"))]
+        let entries = {
+            let limit = if timeout == Some(Duration::ZERO) {
+                self.nonblocking_batch_limit
+            } else {
+                self.blocking_batch_limit
+            };
+            self.notify.port.poll_with_limit(timeout, limit)
+        };
+        #[cfg(feature = "iocp-global")]
+        let entries = self.notify.port.poll(timeout);
+        let result = entries.map(|entries| {
             for e in entries {
                 if let Some(e) = Self::create_entry(notify, &mut self.in_flight, &mut self.waits, e)
                 {
@@ -352,6 +371,9 @@ impl Notify {
         self.awake.reset()
     }
 }
+
+#[cfg(all(test, not(feature = "iocp-global")))]
+mod tests;
 
 impl Wake for Notify {
     fn wake(self: Arc<Self>) {

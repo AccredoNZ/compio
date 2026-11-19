@@ -585,6 +585,8 @@ pub struct ProactorBuilder {
     eventfd: Option<RawFd>,
     driver_type: Option<DriverType>,
     drop_timeout: Duration,
+    iocp_nonblocking_batch_limit: Option<NonZero<u32>>,
+    iocp_blocking_batch_limit: Option<NonZero<u32>>,
     op_flags: OpCodeFlag,
     buffer_pool_size: u16,
     buffer_pool_flag: u16,
@@ -618,6 +620,8 @@ impl ProactorBuilder {
             eventfd: None,
             driver_type: None,
             drop_timeout: Duration::from_secs(5),
+            iocp_nonblocking_batch_limit: None,
+            iocp_blocking_batch_limit: None,
             op_flags: OpCodeFlag::empty(),
             buffer_pool_size: 8,
             buffer_pool_flag: 0,
@@ -630,6 +634,36 @@ impl ProactorBuilder {
     /// exists. The default value is 1024.
     pub fn capacity(&mut self, capacity: u32) -> &mut Self {
         self.capacity = capacity;
+        self
+    }
+
+    /// Limit entries dequeued by a per-thread IOCP poll with a zero timeout.
+    ///
+    /// The default is 1024. Larger limits use the default. A smaller limit
+    /// can give runnable tasks more opportunities to run, but may require
+    /// more polls to drain a backlog.
+    ///
+    /// For native Windows calls, [phnt's `NtRemoveIoCompletionEx` notes]
+    /// document a 16-pointer kernel stack buffer and a kernel allocation when
+    /// the requested count exceeds 16. A limit of 16 avoids that allocation.
+    ///
+    /// [phnt's `NtRemoveIoCompletionEx` notes]: https://ntdoc.m417z.com/ntremoveiocompletionex
+    ///
+    /// This setting applies to the Windows per-thread IOCP driver.
+    pub fn iocp_nonblocking_batch_limit(&mut self, limit: NonZero<u32>) -> &mut Self {
+        self.iocp_nonblocking_batch_limit = Some(limit);
+        self
+    }
+
+    /// Limit entries dequeued by a per-thread IOCP poll that can wait.
+    ///
+    /// The default is 1024. Larger limits use the default. The limit applies
+    /// when the poll timeout is nonzero or absent, even if entries are ready.
+    /// Driver teardown and the global IOCP backend keep their existing size.
+    /// A limit of 16 avoids the native kernel allocation described in
+    /// [phnt's `NtRemoveIoCompletionEx` notes](https://ntdoc.m417z.com/ntremoveiocompletionex).
+    pub fn iocp_blocking_batch_limit(&mut self, limit: NonZero<u32>) -> &mut Self {
+        self.iocp_blocking_batch_limit = Some(limit);
         self
     }
 

@@ -1,5 +1,6 @@
 use std::{
     io,
+    num::NonZero,
     os::windows::io::{AsRawHandle, RawHandle},
     time::Duration,
 };
@@ -29,6 +30,15 @@ impl Port {
 
     pub fn post_raw(&self, optr: *const Overlapped) -> io::Result<()> {
         self.port.post_raw(optr)
+    }
+
+    pub fn poll_with_limit(
+        &self,
+        timeout: Option<Duration>,
+        limit: Option<NonZero<u32>>,
+    ) -> io::Result<impl Iterator<Item = RawEntry> + '_> {
+        let current_id = self.as_raw_handle() as _;
+        self.port.poll_with_limit(timeout, Some(current_id), limit)
     }
 
     pub fn poll(

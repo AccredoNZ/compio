@@ -15,6 +15,7 @@
 use std::{
     io,
     mem::MaybeUninit,
+    num::NonZero,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr::null_mut,
     time::Duration,
@@ -141,8 +142,21 @@ impl CompletionPort {
         timeout: Option<Duration>,
         current_driver: Option<RawFd>,
     ) -> io::Result<impl Iterator<Item = RawEntry>> {
-        let mut entries = Vec::with_capacity(Self::DEFAULT_CAPACITY);
-        let len = match self.poll_raw(timeout, entries.spare_capacity_mut()) {
+        self.poll_with_limit(timeout, current_driver, None)
+    }
+
+    fn poll_with_limit(
+        &self,
+        timeout: Option<Duration>,
+        current_driver: Option<RawFd>,
+        limit: Option<NonZero<u32>>,
+    ) -> io::Result<impl Iterator<Item = RawEntry>> {
+        let capacity = limit.map_or(Self::DEFAULT_CAPACITY, |limit| {
+            (limit.get() as usize).min(Self::DEFAULT_CAPACITY)
+        });
+        let mut entries = Vec::with_capacity(capacity);
+        let slots = &mut entries.spare_capacity_mut()[..capacity];
+        let len = match self.poll_raw(timeout, slots) {
             Ok(len) => len,
             Err(e) if e.raw_os_error() == Some(ERROR_NETNAME_DELETED as _) => 0,
             Err(e) => return Err(e),
