@@ -8,6 +8,8 @@ use std::{
 use compio_buf::{BufResult, SetLenExt};
 #[cfg(unix)]
 use compio_driver::op::{AcceptMulti, Mode, OFlags, Pipe, ReadMulti, Write};
+#[cfg(windows)]
+use compio_driver::op::{TryLockFile, UnlockFile};
 use compio_driver::{
     AsFd, AsRawFd, AsSocketState, BorrowedFd, Extra, OpCode, OwnedFd, Proactor, PushEntry,
     ResultTakeBuffer, SharedFd, TakeBuffer,
@@ -92,6 +94,469 @@ fn open_file(driver: &mut Proactor) -> OwnedFd {
     );
     let (_, op) = push_and_wait(driver, op).unwrap();
     op.into_inner()
+}
+
+#[cfg(windows)]
+fn open_lock_test_handle(path: &std::path::Path) -> SharedFd<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    SharedFd::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(path)
+            .unwrap(),
+    )
+}
+
+#[cfg(windows)]
+fn attach_lock_handles(driver: &mut Proactor, handles: &[&SharedFd<std::fs::File>]) {
+    for handle in handles {
+        driver.attach(handle.as_raw_fd()).unwrap();
+    }
+}
+
+#[cfg(windows)]
+fn loopback_share_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = path.to_str()?;
+    let (drive, rest) = path.split_once(":\\")?;
+    let share = std::path::PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    share.exists().then_some(share)
+}
+
+#[cfg(windows)]
+#[test]
+fn lock_file_pending_completion_over_smb() {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let Some(path) = loopback_share_path(&path) else {
+        eprintln!("the loopback administrative share is not accessible, skipping test");
+        return;
+    };
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+
+    let PushEntry::Pending(mut key) = driver.push(TryLockFile::new(owner.clone(), 64, 16, true))
+    else {
+        panic!("the lock completed synchronously");
+    };
+    let result = loop {
+        driver.poll(None).unwrap();
+        match driver.pop(key) {
+            PushEntry::Pending(k) => key = k,
+            PushEntry::Ready(res) => break res,
+        }
+    };
+    result.0.unwrap();
+
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 64, 16, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 64, 16))
+        .0
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn lock_file_shared_conflict_unlock_and_reacquire() {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 64, 16, false))
+        .0
+        .unwrap();
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 64, 16, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 64, 16))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 64, 16, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(contender.clone(), 64, 16))
+        .0
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn lock_file_conflict_queues_no_packet() {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 64, 16, true))
+        .0
+        .unwrap();
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 64, 16, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+
+    let error = driver.poll(Some(Duration::from_millis(100))).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[cfg(windows)]
+#[test]
+fn lock_file_same_handle_exclusive_then_shared_unlocks_exclusive_first() {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 80, 8, true))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 80, 8, false))
+        .0
+        .unwrap();
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 80, 8, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 80, 8))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 80, 8, false),
+    )
+    .0
+    .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(contender.clone(), 80, 8))
+        .0
+        .unwrap();
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 80, 8, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 80, 8))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 80, 8, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(contender.clone(), 80, 8))
+        .0
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn unlock_file_requires_exact_range_and_preserves_other_lock() {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_NOT_LOCKED};
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 96, 16, true))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 160, 8, true))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 200, 8, true))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, TryLockFile::new(owner.clone(), 208, 8, true))
+        .0
+        .unwrap();
+
+    let error = push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 95, 16))
+        .0
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_NOT_LOCKED as _));
+    let error = push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 96, 8))
+        .0
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_NOT_LOCKED as _));
+    let error = push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 200, 16))
+        .0
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_NOT_LOCKED as _));
+    for offset in [96, 160, 200, 208] {
+        let error = push_and_wait(
+            &mut driver,
+            TryLockFile::new(contender.clone(), offset, 1, true),
+        )
+        .0
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+    }
+
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 96, 16))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 96, 16, true),
+    )
+    .0
+    .unwrap();
+    let error = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 160, 1, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 160, 8))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 200, 8))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 208, 8))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(contender.clone(), 96, 16))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 160, 8, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(contender.clone(), 160, 8))
+        .0
+        .unwrap();
+    for offset in [200, 208] {
+        push_and_wait(
+            &mut driver,
+            TryLockFile::new(contender.clone(), offset, 8, true),
+        )
+        .0
+        .unwrap();
+        push_and_wait(&mut driver, UnlockFile::new(contender.clone(), offset, 8))
+            .0
+            .unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn lock_file_splits_high_offset_bits() {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+    let high_offset = (1_u64 << 32) + 0x100;
+
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(owner.clone(), high_offset, 8, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), 0x100, 8, true),
+    )
+    .0
+    .unwrap();
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), high_offset, 8, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), high_offset, 8))
+        .0
+        .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(contender.clone(), 0x100, 8))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), high_offset, 8, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(
+        &mut driver,
+        UnlockFile::new(contender.clone(), high_offset, 8),
+    )
+    .0
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn lock_file_splits_high_length_bits() {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+    let high_length = (1_u64 << 32) + 0x100;
+    let high_offset = (1_u64 << 32) + 0x80;
+
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(owner.clone(), 0, high_length, true),
+    )
+    .0
+    .unwrap();
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), high_offset, 1, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), high_length, 1, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(
+        &mut driver,
+        UnlockFile::new(contender.clone(), high_length, 1),
+    )
+    .0
+    .unwrap();
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 0, high_length))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), high_offset, 1, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(
+        &mut driver,
+        UnlockFile::new(contender.clone(), high_offset, 1),
+    )
+    .0
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn unlock_file_splits_high_length_bits() {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_NOT_LOCKED};
+
+    let mut driver = Proactor::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.tmp");
+    std::fs::File::create(&path).unwrap();
+    let owner = open_lock_test_handle(&path);
+    let contender = open_lock_test_handle(&path);
+    attach_lock_handles(&mut driver, &[&owner, &contender]);
+    let high_length = (1_u64 << 32) + 0x100;
+    let high_offset = (1_u64 << 32) + 0x80;
+
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(owner.clone(), 0, high_length, true),
+    )
+    .0
+    .unwrap();
+    let error = push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 0, 0x100))
+        .0
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_NOT_LOCKED as _));
+    let conflict = push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), high_offset, 1, true),
+    )
+    .0
+    .unwrap_err();
+    assert_eq!(conflict.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+
+    push_and_wait(&mut driver, UnlockFile::new(owner.clone(), 0, high_length))
+        .0
+        .unwrap();
+    push_and_wait(
+        &mut driver,
+        TryLockFile::new(contender.clone(), high_offset, 1, true),
+    )
+    .0
+    .unwrap();
+    push_and_wait(
+        &mut driver,
+        UnlockFile::new(contender.clone(), high_offset, 1),
+    )
+    .0
+    .unwrap();
 }
 
 fn push_and_wait<O: OpCode + 'static>(driver: &mut Proactor, op: O) -> BufResult<usize, O> {

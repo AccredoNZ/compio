@@ -1,6 +1,6 @@
 cfg_select! {
     windows => {
-        mod iocp;
+        mod_use![iocp];
     }
     fusion => {
         mod iour;
