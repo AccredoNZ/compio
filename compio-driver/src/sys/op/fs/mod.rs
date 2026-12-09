@@ -1,6 +1,7 @@
 cfg_select! {
     windows => {
         mod iocp;
+        pub use iocp::{TryLockFile, UnlockFile};
     }
     fusion => {
         mod iour;

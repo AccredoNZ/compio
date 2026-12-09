@@ -76,6 +76,7 @@ rustix = { workspace = true, features = ["fs", "pipe"] }
 [dev-dependencies]
 nix = { workspace = true, features = ["mman"] }
 criterion = { workspace = true }
+tempfile = { workspace = true }
 
 [build-dependencies]
 cfg_aliases = { workspace = true }
