@@ -1,14 +1,27 @@
 use std::{future::Future, io, mem::ManuallyDrop, path::Path};
+#[cfg(windows)]
+use std::{
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, RawHandle},
+    ptr::NonNull,
+    task::Poll,
+};
 
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut};
 #[cfg(unix)]
 use compio_driver::op::FileStat;
+#[cfg(windows)]
+use compio_driver::{
+    AsRawFd, Extra, OpCode, OpType, RawFd, SharedFd,
+    op::{TryLockFile, UnlockFile},
+};
 use compio_driver::{
     BufferRef, ResultTakeBuffer, ToSharedFd, impl_raw_fd,
     op::{BufResultExt, CloseFile, ReadAt, ReadManagedAt, Sync, WriteAt},
 };
 use compio_io::{AsyncReadAt, AsyncReadManagedAt, AsyncWriteAt, util::Splittable};
 use compio_runtime::{Runtime, fd::AsyncFd};
+#[cfg(windows)]
+use windows_sys::Win32::{Foundation::ERROR_NOT_LOCKED, System::IO::OVERLAPPED};
 #[cfg(all(unix, not(solarish)))]
 use {
     compio_buf::{IoVectoredBuf, IoVectoredBufMut},
@@ -28,6 +41,11 @@ use crate::{Metadata, OpenOptions, Permissions};
 /// If you'd like to use methods from [`AsyncRead`](`compio_io::AsyncRead`) or
 /// [`AsyncWrite`](`compio_io::AsyncWrite`) traits, you can wrap `File` with
 /// [`std::io::Cursor`].
+///
+/// On Windows, use `File::clone()` to share byte-range locks. Do not manage
+/// locks through independently wrapped duplicates of the same handle. Each
+/// wrapper tracks locks separately, but Windows can release the other
+/// wrapper's exclusive lock first.
 ///
 /// # Examples
 /// ```no_run
@@ -57,13 +75,131 @@ use crate::{Metadata, OpenOptions, Permissions};
 #[derive(Debug, Clone)]
 pub struct File {
     pub(crate) inner: AsyncFd<std::fs::File>,
+    #[cfg(windows)]
+    locks: crate::locks::SharedLockMap,
 }
 
 impl File {
     pub(crate) fn from_std(file: std::fs::File) -> io::Result<Self> {
         Ok(Self {
             inner: AsyncFd::new(file)?,
+            #[cfg(windows)]
+            locks: crate::locks::SharedLockMap::default(),
         })
+    }
+
+    /// Attempts to acquire a shared lock on a byte range without waiting.
+    ///
+    /// The range must have nonzero length and the offset of its last byte must
+    /// fit in `u64`.
+    /// Dropping this future before its first poll has no effect. If the future
+    /// is dropped before it returns and the operating system then grants the
+    /// lock, the lock is released again. The one exception is a shared lock
+    /// on a range that this `File` and its clones hold exclusively: it is
+    /// released when the exclusive lock is released or fails. If cleanup fails,
+    /// a later attempt to lock the range retries it.
+    /// Exact shared ranges may nest, including after an exclusive acquisition
+    /// through this `File` and its clones. Other overlapping ranges fail
+    /// immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] for an empty or overflowing
+    /// range, and preserves operating-system errors including lock conflicts.
+    #[cfg(windows)]
+    pub async fn try_lock_shared(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.try_lock(offset, len, false).await
+    }
+
+    /// Attempts to acquire an exclusive lock on a byte range without waiting.
+    ///
+    /// The range must have nonzero length and the offset of its last byte must
+    /// fit in `u64`.
+    /// Dropping this future before its first poll has no effect. If the future
+    /// is dropped before it returns and the operating system then grants the
+    /// lock, the lock is released again. If cleanup fails, a later attempt to
+    /// lock the range retries it.
+    /// Any overlapping range already held through this `File` and its clones
+    /// fails immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] for an empty or overflowing
+    /// range, and preserves operating-system errors including lock conflicts.
+    #[cfg(windows)]
+    pub async fn try_lock_exclusive(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.try_lock(offset, len, true).await
+    }
+
+    #[cfg(windows)]
+    async fn try_lock(&self, offset: u64, len: u64, exclusive: bool) -> io::Result<()> {
+        if len == 0 || offset.checked_add(len - 1).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "byte range must be nonempty and fit in u64",
+            ));
+        }
+        let (submit, waiter) = Runtime::with_current(|runtime| -> io::Result<_> {
+            self.locks.ensure_cleanup_file(|| {
+                self.as_handle()
+                    .try_clone_to_owned()
+                    .map(std::fs::File::from)
+            })?;
+            let (reservation, waiter) = self.locks.try_reserve(offset, len, exclusive)?;
+            let fd = self.to_shared_fd();
+            let handle = fd.as_raw_fd();
+            // Keep the reservation in the submitted operation: dropping the
+            // public future only requests cancellation, so only completion can
+            // establish whether the native lock was acquired. The waiter tells
+            // that completion whether this future still exists.
+            let op = TryLockFileOp {
+                inner: TryLockFile::new(fd, offset, len, exclusive),
+                reservation: Some(reservation),
+                handle,
+            };
+            Ok((runtime.submit(op), waiter))
+        })?;
+        let result = submit.await.0.map(|_| ());
+        waiter.delivered();
+        result
+    }
+
+    /// Releases one acquisition of an exact byte range held through this
+    /// `File` and its clones.
+    ///
+    /// Shared acquisitions are released one at a time. An exclusive acquisition
+    /// is released before any shared acquisitions of the same range. Dropping
+    /// the future after submission leaves completion handling active. Success
+    /// releases one acquisition. If Windows reports `ERROR_NOT_LOCKED`, all
+    /// recorded acquisitions of the range are cleared. Any other unlock error
+    /// leaves the range held.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] for an empty or overflowing
+    /// range, `ERROR_NOT_LOCKED` if the exact range is not held through this
+    /// `File` and its clones, `ERROR_BUSY` if the range has a lock or unlock
+    /// operation in flight, and preserves operating-system errors.
+    #[cfg(windows)]
+    pub async fn unlock(&self, offset: u64, len: u64) -> io::Result<()> {
+        if len == 0 || offset.checked_add(len - 1).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "byte range must be nonempty and fit in u64",
+            ));
+        }
+        let submit = Runtime::with_current(|runtime| -> io::Result<_> {
+            let reservation = self.locks.try_reserve_release(offset, len)?;
+            let fd = self.to_shared_fd();
+            let handle = fd.as_raw_fd();
+            let op = UnlockFileOp {
+                inner: UnlockFile::new(fd, offset, len),
+                reservation: Some(reservation),
+                handle,
+            };
+            Ok(runtime.submit(op))
+        })?;
+        submit.await.0.map(|_| ())
     }
 
     /// Attempts to open a file in read-only mode.
@@ -357,4 +493,576 @@ impl Splittable for &mut File {
     }
 }
 
-impl_raw_fd!(File, std::fs::File, inner, file);
+impl_raw_fd!(File, std::fs::File, inner);
+
+#[cfg(windows)]
+// SAFETY: TryLockFile uses the driver's OVERLAPPED and keeps the file alive
+// through completion.
+unsafe impl OpCode for TryLockFileOp {
+    type Control = LockOpControl<()>;
+
+    unsafe fn init(&mut self, control: &mut Self::Control) {
+        control.handle = Some(self.handle);
+        control.reservation = self.reservation.take().map(LockOpReservation::Acquisition);
+    }
+
+    unsafe fn operate(
+        &mut self,
+        control: &mut Self::Control,
+        overlapped: *mut OVERLAPPED,
+    ) -> Poll<io::Result<usize>> {
+        control.overlapped = NonNull::new(overlapped);
+        control.completion = LockOpCompletion::Pending;
+        let result = unsafe { self.inner.operate(&mut control.inner, overlapped) };
+        if let Poll::Ready(result) = &result {
+            control.completion = LockOpCompletion::Ready(result.is_ok().into());
+        }
+        result
+    }
+
+    fn cancel(
+        &mut self,
+        control: &mut Self::Control,
+        overlapped: *mut OVERLAPPED,
+    ) -> io::Result<()> {
+        self.inner.cancel(&mut control.inner, overlapped)
+    }
+
+    unsafe fn set_result(
+        &mut self,
+        control: &mut Self::Control,
+        result: &io::Result<usize>,
+        _: &Extra,
+    ) {
+        control.complete(result.is_ok().into());
+    }
+}
+
+#[cfg(windows)]
+// SAFETY: UnlockFile resolves the handle in init before operate runs on a
+// worker.
+unsafe impl OpCode for UnlockFileOp {
+    type Control = LockOpControl<RawFd>;
+
+    unsafe fn init(&mut self, control: &mut Self::Control) {
+        control.handle = Some(self.handle);
+        // SAFETY: the inner operation and control are pinned with their
+        // wrappers.
+        unsafe { self.inner.init(&mut control.inner) };
+        control.reservation = self.reservation.take().map(LockOpReservation::Release);
+    }
+
+    fn op_type(&self, control: &Self::Control) -> OpType {
+        self.inner.op_type(&control.inner)
+    }
+
+    unsafe fn operate(
+        &mut self,
+        control: &mut Self::Control,
+        overlapped: *mut OVERLAPPED,
+    ) -> Poll<io::Result<usize>> {
+        control.overlapped = NonNull::new(overlapped);
+        control.completion = LockOpCompletion::Pending;
+        let result = unsafe { self.inner.operate(&mut control.inner, overlapped) };
+        if let Poll::Ready(result) = &result {
+            control.completion = LockOpCompletion::Ready(unlock_released(result));
+        }
+        result
+    }
+
+    unsafe fn set_result(
+        &mut self,
+        control: &mut Self::Control,
+        result: &io::Result<usize>,
+        _: &Extra,
+    ) {
+        control.complete(unlock_released(result));
+    }
+}
+
+// ERROR_NOT_LOCKED proves that no native lock on the range remains, so the
+// whole record is removed.
+#[cfg(windows)]
+fn unlock_released(result: &io::Result<usize>) -> LockOutcome {
+    match result {
+        Ok(_) => LockOutcome::Succeeded,
+        Err(error) if error.raw_os_error() == Some(ERROR_NOT_LOCKED as _) => LockOutcome::NotLocked,
+        Err(_) => LockOutcome::Failed,
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum LockOutcome {
+    Failed,
+    Succeeded,
+    NotLocked,
+}
+
+#[cfg(windows)]
+impl From<bool> for LockOutcome {
+    fn from(succeeded: bool) -> Self {
+        if succeeded {
+            Self::Succeeded
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+#[cfg(windows)]
+enum LockOpReservation {
+    Acquisition(crate::locks::LockReservation),
+    Release(crate::locks::LockReleaseReservation),
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+enum LockOpCompletion {
+    #[default]
+    Unsubmitted,
+    Pending,
+    Ready(LockOutcome),
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct LockOpControl<T> {
+    // This non-owning handle is still alive while the control drops because
+    // Carrier drops its control before the inner operation's SharedFd.
+    handle: Option<RawFd>,
+    overlapped: Option<NonNull<OVERLAPPED>>,
+    inner: T,
+    completion: LockOpCompletion,
+    reservation: Option<LockOpReservation>,
+}
+
+#[cfg(windows)]
+impl<T> LockOpControl<T> {
+    fn complete(&mut self, outcome: LockOutcome) {
+        let succeeded = matches!(outcome, LockOutcome::Succeeded);
+        match self.reservation.take() {
+            Some(LockOpReservation::Acquisition(mut reservation)) => {
+                reservation.complete(succeeded);
+            }
+            Some(LockOpReservation::Release(mut reservation)) => {
+                if matches!(outcome, LockOutcome::NotLocked) {
+                    reservation.complete_not_locked();
+                } else {
+                    reservation.complete(succeeded);
+                }
+            }
+            None => {}
+        }
+        self.handle = None;
+        self.overlapped = None;
+        self.completion = LockOpCompletion::Unsubmitted;
+    }
+
+    fn query_completion(&self) -> Option<LockOutcome> {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_IO_INCOMPLETE, ERROR_NOT_LOCKED, GetLastError},
+            System::IO::GetOverlappedResult,
+        };
+
+        let (Some(handle), Some(overlapped)) = (self.handle, self.overlapped) else {
+            return None;
+        };
+        let mut transferred = 0;
+        // SAFETY: the driver retains the RawOp and its OVERLAPPED until the
+        // terminal completion. Carrier drops this control before the inner
+        // operation, so the handle is still open. This call does not wait.
+        let result =
+            unsafe { GetOverlappedResult(handle, overlapped.as_ptr(), &mut transferred, 0) };
+        if result != 0 {
+            return Some(LockOutcome::Succeeded);
+        }
+
+        // With the same valid handle and completed OVERLAPPED, every error
+        // except ERROR_IO_INCOMPLETE is the native operation's terminal error.
+        // SAFETY: GetLastError has no pointer or handle preconditions.
+        match unsafe { GetLastError() } {
+            ERROR_IO_INCOMPLETE => None,
+            ERROR_NOT_LOCKED if matches!(self.reservation, Some(LockOpReservation::Release(_))) => {
+                Some(LockOutcome::NotLocked)
+            }
+            _ => Some(LockOutcome::Failed),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<T> Drop for LockOpControl<T> {
+    fn drop(&mut self) {
+        if self.reservation.is_none() {
+            return;
+        }
+        let succeeded = match self.completion {
+            LockOpCompletion::Ready(succeeded) => Some(succeeded),
+            LockOpCompletion::Pending => self.query_completion(),
+            LockOpCompletion::Unsubmitted => None,
+        };
+        if let Some(succeeded) = succeeded {
+            self.complete(succeeded);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct UnlockFileOp {
+    inner: UnlockFile<SharedFd<std::fs::File>>,
+    reservation: Option<crate::locks::LockReleaseReservation>,
+    handle: RawFd,
+}
+
+#[cfg(windows)]
+struct TryLockFileOp {
+    inner: TryLockFile<SharedFd<std::fs::File>>,
+    reservation: Option<crate::locks::LockReservation>,
+    handle: RawFd,
+}
+
+#[cfg(windows)]
+impl FromRawHandle for File {
+    unsafe fn from_raw_handle(handle: RawHandle) -> Self {
+        Self {
+            // SAFETY: the caller guarantees ownership of this raw handle; the
+            // AsyncFd conversion preserves that contract.
+            inner: unsafe { AsyncFd::from_raw_handle(handle) },
+            locks: crate::locks::SharedLockMap::default(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl AsHandle for File {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.inner.as_handle()
+    }
+}
+
+#[cfg(windows)]
+impl AsRawHandle for File {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.inner.as_raw_handle()
+    }
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        pin::Pin,
+        time::Duration,
+    };
+
+    use compio_driver::AsRawFd;
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::{
+            IO::{GetOverlappedResult, OVERLAPPED},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    };
+
+    use super::*;
+
+    // Mirrors the relevant RawOp field order and pins native storage while an
+    // operation can still reference it.
+    struct CompletionlessOp<O: OpCode> {
+        overlapped: OVERLAPPED,
+        control: O::Control,
+        op: O,
+        event: OwnedHandle,
+    }
+
+    impl<O: OpCode> CompletionlessOp<O> {
+        fn new(op: O) -> Pin<Box<Self>> {
+            // SAFETY: null attributes/name request a new unnamed manual-reset
+            // event.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            assert!(
+                !event.is_null(),
+                "CreateEventW failed: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: CreateEventW returned a new owned event handle.
+            let event = unsafe { OwnedHandle::from_raw_handle(event) };
+            // Suppress the IOCP packet because this test consumes the
+            // native result directly and intentionally omits set_result.
+            let overlapped = OVERLAPPED {
+                hEvent: (event.as_raw_handle() as usize | 1) as _,
+                ..OVERLAPPED::default()
+            };
+            let mut submitted = Box::pin(Self {
+                overlapped,
+                control: O::Control::default(),
+                op,
+                event,
+            });
+            // SAFETY: the Box is pinned before init, and remains pinned until
+            // the native request has reached a terminal state.
+            unsafe {
+                let submitted = Pin::get_unchecked_mut(submitted.as_mut());
+                O::init(&mut submitted.op, &mut submitted.control);
+            }
+            submitted
+        }
+
+        fn complete_native(mut self: Pin<Box<Self>>, handle: RawFd) -> io::Result<usize> {
+            let result = {
+                // SAFETY: self is pinned, and remains so until native
+                // completion.
+                let submitted = unsafe { self.as_mut().get_unchecked_mut() };
+                unsafe {
+                    submitted.op.operate(
+                        &mut submitted.control,
+                        std::ptr::addr_of_mut!(submitted.overlapped),
+                    )
+                }
+            };
+            match result {
+                Poll::Ready(result) => result,
+                Poll::Pending => {
+                    // SAFETY: the owned event remains alive while self is
+                    // pinned.
+                    let event = self.as_ref().get_ref().event.as_raw_handle();
+                    // The lock operations are non-waiting; the bounded wait
+                    // exists only to safely dispose of the native request.
+                    let wait = unsafe { WaitForSingleObject(event, 5_000) };
+                    if wait != WAIT_OBJECT_0 {
+                        // SAFETY: intentionally leak the whole pinned request
+                        // (including its OVERLAPPED, fd and event) if native
+                        // completion has not been observed.
+                        let request = unsafe { Pin::into_inner_unchecked(self) };
+                        let _ = Box::leak(request);
+                        panic!("native operation did not signal before test timeout");
+                    }
+                    // SAFETY: the event is signaled, so the request is
+                    // terminal; the handle and OVERLAPPED still belong to the
+                    // pinned request.
+                    let submitted = self.as_ref().get_ref();
+                    let mut transferred = 0;
+                    // SAFETY: this real native operation owns this OVERLAPPED
+                    // and the supplied handle remains open in the pinned test
+                    // op.
+                    let result = unsafe {
+                        GetOverlappedResult(
+                            handle as _,
+                            std::ptr::addr_of!(submitted.overlapped).cast_mut(),
+                            &mut transferred,
+                            0,
+                        )
+                    };
+                    if result == 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(transferred as usize)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn open_lock_pair() -> (tempfile::NamedTempFile, File, File) {
+        let tempfile = tempfile::NamedTempFile::new().unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tempfile.path())
+            .await
+            .unwrap();
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tempfile.path())
+            .await
+            .unwrap();
+        // A public acquisition gives the File its cleanup handle.
+        file.try_lock_shared(900, 1).await.unwrap();
+        (tempfile, file, contender)
+    }
+
+    // Completes a real native acquisition for a reservation and returns the
+    // waiter that stands for the public future.
+    fn acquire_with_waiter(
+        file: &File,
+        offset: u64,
+        exclusive: bool,
+        drop_waiter_first: bool,
+    ) -> Option<crate::locks::LockWaiter> {
+        let (reservation, waiter) = file.locks.try_reserve(offset, 8, exclusive).unwrap();
+        let waiter = (!drop_waiter_first).then_some(waiter);
+        let submitted = CompletionlessOp::new(TryLockFileOp {
+            inner: TryLockFile::new(file.to_shared_fd(), offset, 8, exclusive),
+            reservation: Some(reservation),
+            handle: file.as_raw_fd(),
+        });
+        submitted.complete_native(file.as_raw_fd()).unwrap();
+        waiter
+    }
+
+    #[compio_macros::test]
+    async fn acquisition_completed_after_future_drop_is_released() {
+        let (_tempfile, file, contender) = open_lock_pair().await;
+
+        assert!(acquire_with_waiter(&file, 400, true, true).is_none());
+
+        assert_eq!(file.locks.test_state_at(407), None);
+        contender.try_lock_exclusive(400, 8).await.unwrap();
+    }
+
+    #[compio_macros::test]
+    async fn acquisition_completed_before_future_drop_is_released() {
+        use windows_sys::Win32::Foundation::ERROR_BUSY;
+        let (_tempfile, file, contender) = open_lock_pair().await;
+
+        file.try_lock_shared(416, 8).await.unwrap();
+        let waiter = acquire_with_waiter(&file, 416, false, false);
+        assert_eq!(file.locks.test_state_at(423), Some((2, false, 1, false)));
+        let error = file.clone().unlock(416, 8).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_BUSY as _));
+        let (unlocked, paused) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let cleanup = std::thread::spawn(move || {
+            crate::locks::AFTER_CLEANUP_UNLOCK.set(Some(Box::new(move || {
+                unlocked.send(()).unwrap();
+                resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+            })));
+            drop(waiter);
+        });
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        let clone = file.clone();
+        let error = clone.unlock(416, 8).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_BUSY as _));
+        clone.try_lock_exclusive(424, 8).await.unwrap();
+        clone.unlock(424, 8).await.unwrap();
+        resume.send(()).unwrap();
+        cleanup.join().unwrap();
+        assert!(contender.try_lock_exclusive(416, 8).await.is_err());
+        clone.unlock(416, 8).await.unwrap();
+
+        assert_eq!(file.locks.test_state_at(423), None);
+        contender.try_lock_exclusive(416, 8).await.unwrap();
+    }
+
+    #[compio_macros::test]
+    async fn failed_abandoned_exclusive_cleanup() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION};
+
+        use crate::locks::CLEANUP_ERROR;
+        let (_tempfile, file, contender) = open_lock_pair().await;
+        let clone = file.clone();
+        let waiter = acquire_with_waiter(&file, 416, true, false);
+        CLEANUP_ERROR.set(Some(ERROR_ACCESS_DENIED as _));
+        drop(waiter);
+        assert_eq!(
+            clone
+                .try_lock_shared(416, 8)
+                .await
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as _)
+        );
+        CLEANUP_ERROR.set(None);
+        assert_eq!(
+            clone.unlock(420, 4).await.unwrap_err().raw_os_error(),
+            Some(ERROR_NOT_LOCKED as _)
+        );
+        assert_eq!(
+            contender
+                .try_lock_exclusive(416, 8)
+                .await
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_LOCK_VIOLATION as _)
+        );
+        clone.try_lock_shared(416, 8).await.unwrap();
+        clone.unlock(416, 8).await.unwrap();
+        contender.try_lock_exclusive(416, 8).await.unwrap();
+    }
+
+    #[compio_macros::test]
+    async fn delivered_acquisition_stays_held() {
+        let (_tempfile, file, contender) = open_lock_pair().await;
+
+        let waiter = acquire_with_waiter(&file, 432, true, false).unwrap();
+        waiter.delivered();
+
+        assert_eq!(file.locks.test_state_at(439), Some((1, true, 0, false)));
+        assert!(contender.try_lock_shared(432, 8).await.is_err());
+        file.unlock(432, 8).await.unwrap();
+    }
+
+    #[compio_macros::test]
+    async fn dropped_shared_acquisition_on_exclusive_record_is_released_with_it() {
+        let (_tempfile, file, contender) = open_lock_pair().await;
+        file.try_lock_exclusive(448, 8).await.unwrap();
+
+        assert!(acquire_with_waiter(&file, 448, false, true).is_none());
+
+        // An unlock here would release the exclusive lock, not the shared one.
+        assert_eq!(file.locks.test_state_at(455), Some((2, true, 0, false)));
+        assert!(contender.try_lock_shared(448, 8).await.is_err());
+        file.unlock(448, 8).await.unwrap();
+        assert_eq!(file.locks.test_state_at(455), None);
+        contender.try_lock_exclusive(448, 8).await.unwrap();
+    }
+
+    #[compio_macros::test]
+    async fn callback_free_native_not_locked_unlock_releases_record() {
+        let tempfile = tempfile::NamedTempFile::new().unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tempfile.path())
+            .await
+            .unwrap();
+        file.try_lock_exclusive(208, 8).await.unwrap();
+
+        // Release the native range out of band, so the submitted exact unlock
+        // reaches a completed ERROR_NOT_LOCKED failure while its File
+        // reservation stays pending. Dropping the token must release the
+        // record.
+        let external = CompletionlessOp::new(UnlockFile::new(file.to_shared_fd(), 208, 8));
+        external.complete_native(file.as_raw_fd()).unwrap();
+
+        let reservation = file.locks.try_reserve_release(208, 8).unwrap();
+        let submitted = CompletionlessOp::new(UnlockFileOp {
+            inner: UnlockFile::new(file.to_shared_fd(), 208, 8),
+            reservation: Some(reservation),
+            handle: file.as_raw_fd(),
+        });
+        let error = submitted
+            .complete_native(file.as_raw_fd())
+            .expect_err("unlocking an already-released range must fail");
+        assert_eq!(error.raw_os_error(), Some(ERROR_NOT_LOCKED as _));
+
+        assert_eq!(file.locks.test_state_at(215), None);
+
+        let waiter = acquire_with_waiter(&file, 208, true, false);
+        let external = CompletionlessOp::new(UnlockFile::new(file.to_shared_fd(), 208, 8));
+        external.complete_native(file.as_raw_fd()).unwrap();
+        drop(waiter);
+        assert_eq!(file.locks.test_state_at(215), None);
+    }
+
+    #[compio_macros::test]
+    async fn clone_can_retry_aborted_unlock() {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_OPERATION_ABORTED};
+
+        let (_tempfile, file, contender) = open_lock_pair().await;
+        let clone = file.clone();
+        file.try_lock_exclusive(80, 4).await.unwrap();
+        let reservation = file.locks.try_reserve_release(80, 4).unwrap();
+        let mut control = LockOpControl::<()>::default();
+        control.reservation = Some(LockOpReservation::Release(reservation));
+        let error = io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as _);
+        control.complete(unlock_released(&Err(error)));
+
+        let error = contender.try_lock_exclusive(80, 4).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_LOCK_VIOLATION as _));
+        clone.unlock(80, 4).await.unwrap();
+        contender.try_lock_exclusive(80, 4).await.unwrap();
+    }
+}

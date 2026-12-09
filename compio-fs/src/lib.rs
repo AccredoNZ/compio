@@ -19,6 +19,9 @@
 mod file;
 pub use file::*;
 
+#[cfg(windows)]
+mod locks;
+
 mod open_options;
 pub use open_options::*;
 
